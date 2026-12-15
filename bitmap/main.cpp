@@ -1,4 +1,7 @@
+#include <algorithm>
+#include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
@@ -6,9 +9,102 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
+
+struct Pixel {
+    unsigned R, G, B;
+    double Y;
+
+    Pixel(unsigned r, unsigned g, unsigned b)
+        : R(r), G(g), B(b), Y((2126.0 * r + 7152.0 * g + 722.0 * b) / 10000.0) {}
+};
+
+struct ChannelStats {
+    std::array<std::uint64_t, 256> histogram{};
+    double sum = 0;
+    std::uint64_t count = 0;
+
+    void add(double value) {
+        ++histogram[std::lround(value)];
+        sum += value;
+        ++count;
+    }
+
+    double mean() const { return sum / count; }
+
+    double median() const {
+        const auto level_at = [&](std::uint64_t rank) {
+            std::uint64_t cumulative = 0;
+            for (unsigned level = 0; level < histogram.size(); ++level) {
+                cumulative += histogram[level];
+                if (cumulative > rank) return level;
+            }
+            throw std::logic_error("Empty or inconsistent histogram.");
+        };
+        return (level_at((count - 1) / 2) + level_at(count / 2)) / 2.0;
+    }
+};
+
+using RGBStats = std::array<ChannelStats, 3>;
+
+struct WhiteBalance {
+    std::array<double, 3> gains;
+    RGBStats corrected;
+};
+
+class Bitmap {
+    int width, height;
+    std::vector<Pixel> pixels;
+
+public:
+    Bitmap(int w, int h, std::vector<Pixel> data)
+        : width(w), height(h), pixels(std::move(data)) {
+        if (w <= 0 || h <= 0 || static_cast<std::uint64_t>(w) * h != pixels.size())
+            throw std::invalid_argument("Invalid bitmap dimensions.");
+    }
+
+    Pixel GetPixel(int x, int y) const {
+        if (x < 0 || x >= width || y < 0 || y >= height)
+            throw std::out_of_range("Pixel outside image.");
+        return pixels[static_cast<std::size_t>(y) * width + x];
+    }
+
+    ChannelStats exposure() const {
+        ChannelStats stats;
+        for (const Pixel& p : pixels) stats.add(p.Y);
+        return stats;
+    }
+
+    RGBStats rgb_statistics() const {
+        RGBStats stats{};
+        for (const Pixel& p : pixels) {
+            stats[0].add(p.R);
+            stats[1].add(p.G);
+            stats[2].add(p.B);
+        }
+        return stats;
+    }
+
+    WhiteBalance white_balance(const RGBStats& original) const {
+        WhiteBalance result{};
+        const double target = std::max({original[0].mean(), original[1].mean(), original[2].mean()});
+        for (unsigned i = 0; i < 3; ++i) {
+            const double avg = original[i].mean();
+            result.gains[i] = avg == 0 ? 1.0 : target / avg;
+        }
+        for (const Pixel& p : pixels) {
+            const std::array channels{p.R, p.G, p.B};
+            for (unsigned i = 0; i < 3; ++i) {
+                const double corrected = std::clamp(channels[i] * result.gains[i], 0.0, 255.0);
+                result.corrected[i].add(std::round(corrected));
+            }
+        }
+        return result;
+    }
+};
 
 std::uint16_t read_u16(const std::vector<unsigned char>& bytes, std::size_t offset) {
     if (offset + 2 > bytes.size()) {
@@ -58,10 +154,19 @@ bool valid_channel_mask(unsigned mask) {
     return (normalized & (normalized + 1)) == 0;
 }
 
-void print_color(const char* label, const Color& color) {
-    std::cout << label << " R: " << color.red
-              << " G: " << color.green
-              << " B: " << color.blue << '\n';
+void print_color(const char* label, const Pixel& color) {
+    std::cout << label << " R: " << color.R
+              << " G: " << color.G
+              << " B: " << color.B << '\n';
+}
+
+void print_stats(char channel, const ChannelStats& stats, bool show_bins) {
+    std::cout << channel << " mean: " << stats.mean() << "  median: " << stats.median() << '\n';
+    if (show_bins) {
+        std::cout << channel << " histogram [0..255]:";
+        for (auto count : stats.histogram) std::cout << ' ' << count;
+        std::cout << '\n';
+    }
 }
 
 } // namespace
@@ -154,7 +259,7 @@ int main(int argc, char** argv) {
 
         const auto pixel_offset = static_cast<std::size_t>(pixel_offset_value);
         const auto row_stride = static_cast<std::size_t>(row_stride_64);
-        const auto pixel_at = [&](std::uint32_t x, std::uint32_t y) -> Color {
+        const auto pixel_at = [&](std::uint32_t x, std::uint32_t y) -> Pixel {
             const auto row = pixel_offset + (top_down ? y : height - 1 - y) * row_stride;
             std::size_t position;
             if (bits_per_pixel == 4) {
@@ -173,6 +278,15 @@ int main(int argc, char** argv) {
             return {bytes[position + 2], bytes[position + 1], bytes[position]};
         };
 
+        std::vector<Pixel> pixels;
+        const auto count = static_cast<std::uint64_t>(width) * height;
+        if (count > pixels.max_size()) throw std::runtime_error("Bitmap is too large.");
+        pixels.reserve(static_cast<std::size_t>(count));
+        for (unsigned y = 0; y < height; ++y) {
+            for (unsigned x = 0; x < width; ++x) pixels.push_back(pixel_at(x, y));
+        }
+        const Bitmap bitmap(signed_width, static_cast<int>(height), std::move(pixels));
+
         std::cout << "BMP header\n"
                   << "Signature: BM\n"
                   << "File size: " << declared_file_size << " bytes\n"
@@ -186,10 +300,22 @@ int main(int argc, char** argv) {
                   << "Image data size: " << image_size << " bytes\n\n"
                   << "Corner colors\n";
 
-        print_color("Top-left:", pixel_at(0, 0));
-        print_color("Top-right:", pixel_at(width - 1, 0));
-        print_color("Bottom-left:", pixel_at(0, height - 1));
-        print_color("Bottom-right:", pixel_at(width - 1, height - 1));
+        print_color("Top-left:", bitmap.GetPixel(0, 0));
+        print_color("Top-right:", bitmap.GetPixel(width - 1, 0));
+        print_color("Bottom-left:", bitmap.GetPixel(0, height - 1));
+        print_color("Bottom-right:", bitmap.GetPixel(width - 1, height - 1));
+
+        const bool show_bins = argc > 2 && std::string(argv[2]) == "--histograms";
+        std::cout << std::fixed << std::setprecision(3) << "\nExposure\n";
+        print_stats('Y', bitmap.exposure(), show_bins);
+        const auto original = bitmap.rgb_statistics();
+        const auto balance = bitmap.white_balance(original);
+        std::cout << "\nOriginal RGB\n";
+        for (unsigned i = 0; i < 3; ++i) print_stats("RGB"[i], original[i], show_bins);
+        std::cout << "\nWhite balance gains (R G B):";
+        for (double gain : balance.gains) std::cout << ' ' << gain;
+        std::cout << "\nCorrected RGB\n";
+        for (unsigned i = 0; i < 3; ++i) print_stats("RGB"[i], balance.corrected[i], show_bins);
     } catch (const std::exception& error) {
         std::cerr << "Error: " << error.what() << '\n';
         return 1;
