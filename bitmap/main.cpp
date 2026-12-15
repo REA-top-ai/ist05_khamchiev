@@ -1,3 +1,4 @@
+#include <bit>
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
@@ -37,19 +38,24 @@ struct Color {
     unsigned blue;
 };
 
-Color pixel_at(const std::vector<unsigned char>& bytes,
-               std::size_t pixel_offset,
-               std::size_t row_stride,
-               std::uint32_t width,
-               std::uint32_t height,
-               bool top_down,
-               std::uint16_t bits_per_pixel,
-               std::uint32_t x,
-               std::uint32_t y) {
-    const std::uint32_t stored_y = top_down ? y : height - 1 - y;
-    const std::size_t pixel_size = bits_per_pixel / 8;
-    const std::size_t position = pixel_offset + stored_y * row_stride + x * pixel_size;
-    return {bytes[position + 2], bytes[position + 1], bytes[position]};
+unsigned channel_value(unsigned pixel, unsigned mask) {
+    const auto shift = std::countr_zero(mask);
+    const unsigned width = std::bit_width(mask >> shift);
+    const unsigned value = (pixel & mask) >> shift;
+    // Repeat the source bits to fill an 8-bit channel, as in RGB565 decoding.
+    unsigned expanded = value;
+    unsigned bits = width;
+    while (bits < 8) {
+        expanded = (expanded << width) | value;
+        bits += width;
+    }
+    return expanded >> (bits - 8);
+}
+
+bool valid_channel_mask(unsigned mask) {
+    if (mask == 0 || mask > 0xffff) return false;
+    const unsigned normalized = mask >> std::countr_zero(mask);
+    return (normalized & (normalized + 1)) == 0;
 }
 
 void print_color(const char* label, const Color& color) {
@@ -106,8 +112,33 @@ int main(int argc, char** argv) {
         if (planes != 1) {
             throw std::runtime_error("Invalid BMP header: planes must be 1.");
         }
-        if ((bits_per_pixel != 24 && bits_per_pixel != 32) || compression != 0) {
-            throw std::runtime_error("Only uncompressed 24-bit and 32-bit BMP files are supported.");
+        const auto header_end = static_cast<std::size_t>(14ULL + dib_header_size);
+        if (pixel_offset_value < header_end || pixel_offset_value > bytes.size()) {
+            throw std::runtime_error("Invalid BMP pixel data offset.");
+        }
+        std::uint32_t palette_size = 0;
+        Color masks{0x7c00, 0x03e0, 0x001f}; // Default 16-bit BI_RGB layout.
+        if (bits_per_pixel == 16 && compression == 3) {
+            // RGB masks follow the first 40 DIB bytes, also for extended headers.
+            if ((dib_header_size != 40 && dib_header_size < 52) || pixel_offset_value < 66) {
+                throw std::runtime_error("Missing BMP channel masks.");
+            }
+            masks = {read_u32(bytes, 54), read_u32(bytes, 58), read_u32(bytes, 62)};
+            if (!valid_channel_mask(masks.red) || !valid_channel_mask(masks.green) ||
+                !valid_channel_mask(masks.blue) || (masks.red & masks.green) ||
+                (masks.red & masks.blue) || (masks.green & masks.blue)) {
+                throw std::runtime_error("Invalid BMP channel masks.");
+            }
+        } else if (compression != 0 || (bits_per_pixel != 4 && bits_per_pixel != 16 &&
+                                        bits_per_pixel != 24 && bits_per_pixel != 32)) {
+            throw std::runtime_error("Unsupported BMP pixel format.");
+        }
+        if (bits_per_pixel == 4) {
+            palette_size = read_u32(bytes, 46);
+            if (palette_size == 0) palette_size = 16;
+            if (palette_size > 16 || palette_size > (pixel_offset_value - header_end) / 4) {
+                throw std::runtime_error("Invalid BMP palette size.");
+            }
         }
 
         const auto width = static_cast<std::uint32_t>(signed_width);
@@ -123,6 +154,24 @@ int main(int argc, char** argv) {
 
         const auto pixel_offset = static_cast<std::size_t>(pixel_offset_value);
         const auto row_stride = static_cast<std::size_t>(row_stride_64);
+        const auto pixel_at = [&](std::uint32_t x, std::uint32_t y) -> Color {
+            const auto row = pixel_offset + (top_down ? y : height - 1 - y) * row_stride;
+            std::size_t position;
+            if (bits_per_pixel == 4) {
+                const unsigned packed = bytes[row + x / 2];
+                const unsigned index = x % 2 == 0 ? packed >> 4 : packed & 15;
+                if (index >= palette_size) throw std::runtime_error("Invalid BMP palette index.");
+                position = header_end + index * 4;
+            } else {
+                position = row + static_cast<std::size_t>(x) * (bits_per_pixel / 8);
+                if (bits_per_pixel == 16) {
+                    const unsigned pixel = read_u16(bytes, position);
+                    return {channel_value(pixel, masks.red), channel_value(pixel, masks.green),
+                            channel_value(pixel, masks.blue)};
+                }
+            }
+            return {bytes[position + 2], bytes[position + 1], bytes[position]};
+        };
 
         std::cout << "BMP header\n"
                   << "Signature: BM\n"
@@ -133,18 +182,14 @@ int main(int argc, char** argv) {
                   << "Height: " << height << " pixels\n"
                   << "Planes: " << planes << '\n'
                   << "Bits per pixel: " << bits_per_pixel << '\n'
-                  << "Compression: " << compression << " (BI_RGB)\n"
+                  << "Compression: " << compression << (compression == 3 ? " (BI_BITFIELDS)\n" : " (BI_RGB)\n")
                   << "Image data size: " << image_size << " bytes\n\n"
                   << "Corner colors\n";
 
-        print_color("Top-left:", pixel_at(bytes, pixel_offset, row_stride, width, height,
-                                          top_down, bits_per_pixel, 0, 0));
-        print_color("Top-right:", pixel_at(bytes, pixel_offset, row_stride, width, height,
-                                           top_down, bits_per_pixel, width - 1, 0));
-        print_color("Bottom-left:", pixel_at(bytes, pixel_offset, row_stride, width, height,
-                                             top_down, bits_per_pixel, 0, height - 1));
-        print_color("Bottom-right:", pixel_at(bytes, pixel_offset, row_stride, width, height,
-                                              top_down, bits_per_pixel, width - 1, height - 1));
+        print_color("Top-left:", pixel_at(0, 0));
+        print_color("Top-right:", pixel_at(width - 1, 0));
+        print_color("Bottom-left:", pixel_at(0, height - 1));
+        print_color("Bottom-right:", pixel_at(width - 1, height - 1));
     } catch (const std::exception& error) {
         std::cerr << "Error: " << error.what() << '\n';
         return 1;
