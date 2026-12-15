@@ -6,9 +6,10 @@
 
 ## Сборка
 
-Из папки `bitmaps` выполните:
+Из корня репозитория выполните
 
 ```bash
+cd bitmap
 cmake -B build -S .
 cmake --build build
 ```
@@ -22,13 +23,13 @@ cmake --build build
 Windows (PowerShell):
 
 ```powershell
-.\build\bitmap.exe .\image.bmp
+.\build\Debug\bitmap.exe .\images\lena.bmp
 ```
 
 Linux/macOS:
 
 ```bash
-./build/bitmap ./image.bmp
+./build/bitmap ./images/lena.bmp
 ```
 
 Если аргумент не указан, программа ищет файл `image.bmp` в текущей папке.
